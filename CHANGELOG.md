@@ -17,6 +17,21 @@ from the same save in the same house (`victory-abtest`; standing, or turning the
 time). In-run A/B: phases of 20 s alternating inside one run (`VICTORY_AB`), compared with the
 scene's draw count taken out.
 
+### The game's memory is not swapped out (launcher, `VICTORY_NOSWAP`, on by default)
+Turning runs fell, a few minutes in and in about half of them, from ~22 to 12-14 fps: with the
+same work, the write-watch queries took 3-4 times as long (~30 -> ~100 ms per 5 s line) and the
+copies 2.3 times as long for the same bytes. Sampling the game's process showed why: with ~6 GB of
+RAM left beside it and a zram swap at `vm.swappiness` 150, the kernel began swapping the game's
+memory out exactly at that moment (its swap 322 -> 885 MB within 10 s), and up to 6.2 GB of the
+7.8 GB title memory (a `memfd`) ended up in zram; every copy and page-table walk then touched
+swapped pages. (Huge pages were not the difference: the title memory has none in any run.)
+The launcher now starts the game in a systemd user scope with `MemorySwapMax=0` and
+`MemoryZSwapMax=0` (cgroup v2, memory controller delegated to the user session, the systemd
+default; no root): its pages stay in RAM and the kernel reclaims elsewhere. Where no such scope
+can be made, the game starts as before. `VICTORY_NOSWAP=0`: off. Run-level A/B turning, 5-minute
+runs, 2+2: -0.4 +- 0.1 ms even though none of those runs got swapped; the 22 -> 12-14 fps state
+cannot happen any more.
+
 ### Placed textures found by hash; the filler count only in diagnostics builds
 `texture_at` runs for every view of a placed texture a draw's tables name. Its map was an ordered
 map with 120-byte keys compared along the tree, under the lock every recording thread takes; it
@@ -123,6 +138,33 @@ Off until that part is done.
   of page by page (`change` in `xmem.rs`), with the soft views on, turning: +1.3 ms. Not kept.
 - The title's own `QueryPerformanceCounter` (its import from `api-ms-win-core-profile-l1-1-0`)
   from the same TSC clock: -0.1 ms, no crash; not kept (the title's timing stays the host's).
+- Stores beside the guard a block takes before it is opened (`titlewrite::MOST`, 4): 12 gave
+  +0.3 ms, 2 gave +0.1 ms in 7-minute in-run A/Bs. 4 stays; the switch was not kept.
+- `VICTORY_SLEEP_CAP` (the title's sleeps over 4 ms made 4 ms; a timeline put 3 ms a frame of the
+  critical chain in its `SleepEx`) with the cap held off for the first 90 s (from the start the
+  title had crashed while loading): no crash, -0.1 ms in a 7-minute in-run A/B. Not kept.
+- Not GPU-bound standing: `gpu_busy_percent` reads 100 % (the card is kept awake), and at
+  `VICTORY_RENDER_SCALE=0.5` the frame was ~35 ms against ~36. The timeline's critical chain per
+  frame: ~13 ms the title's own code on its threads, 4.7 ms the card, 3 ms a title sleep, 2 ms
+  `VirtualProtect` (write faults), 1.6 ms the heap thread; the card runs 22 ms of each frame.
+- The title's not alertable `Sleep(0)` (some 178,000 a second standing, its spin-waits' back-off;
+  under Wine each a `sched_yield`, 387 ms of yields a second) spun as 64 `pause`s for all but every
+  8th: yields down to ~34,000 a second, frame time +0.0 ms in a 7-minute in-run A/B. The spinning
+  threads are idle, not the limit. Not kept.
+- `shape_index` (the shapes of placed views, looked up for nearly every placed view the title
+  writes) a hash map instead of an ordered map with 113-byte keys: -0.4 +- 0.5 ms over 2+2 standing
+  runs, not significant; kept (no behaviour change).
+- Diagnostics: `VICTORY_CLOCK_CALLERS=1` logs who reads the clock (every 256th call's five frames,
+  as offsets in victory.exe). Standing: ~3.5 million reads a second, nearly all diagnostics-only
+  meters (`list::with_state`, `HostHeap::dynamic`) and the title's `SleepEx` counting.
+- `VICTORY_STORE_BESIDE=1` (the title's faulting stores into guarded blocks done in the handler, no
+  protection change) re-measured standing: the in-run A/B, whose other phases have it off, gives
+  -3.2 ms (-8.4 %) for it. It is already on by default in the launchers (`victory-run`,
+  `linux/victory-proton.sh`), so a run-level comparison against "unset" compares on with on
+  (+0.2 +- 0.2, as measured). Nothing to change. (`COPY_BESIDE`: -0.1 in the same A/B.)
+- `upload_from` asking the list's own first-use set before the global host-written lock (and that
+  set on the address hasher): -0.0 +- 0.9 ms over 2+2 standing runs, list calls 5.57 against
+  5.62 us. Not kept.
 - A descriptor slot's kept resource taken by reference (no reference count change for the same
   one again) and two slot maps on the address hasher: +0.6 +- 0.3 ms, worse (callers that passed
   theirs by value now cloned and dropped it). Reverted.

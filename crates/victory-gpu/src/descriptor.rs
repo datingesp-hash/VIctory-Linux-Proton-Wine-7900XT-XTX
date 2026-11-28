@@ -1115,7 +1115,9 @@ struct Views {
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// (A hash map: only looked up and filled; an ordered map compared the
+    /// 113-byte keys along the tree, for nearly every placed view written.)
+    shape_index: std::collections::HashMap<Shape, u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1128,7 +1130,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 

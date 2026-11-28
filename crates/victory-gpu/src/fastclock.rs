@@ -72,6 +72,10 @@ unsafe extern "system" fn counter(out: *mut i64) -> i32 {
         unsafe { *out = host_counter() as i64 };
         return 1;
     }
+    #[cfg(feature = "diagnostics")]
+    if callers::ON.load(Relaxed) {
+        callers::note();
+    }
     let now = tsc();
     let scale = SCALE.load(Relaxed);
     loop {
@@ -131,6 +135,8 @@ fn invariant_tsc() -> bool {
 /// Points victory.exe's import of `QueryPerformanceCounter` at [`counter`]
 /// (see the module's comment). Call once, early, before other threads.
 pub fn install() {
+    #[cfg(feature = "diagnostics")]
+    callers::read_switch();
     if std::env::var_os("VICTORY_FAST_CLOCK").is_some_and(|v| v == "0") || !invariant_tsc() {
         return;
     }
@@ -234,6 +240,66 @@ unsafe fn patch_import(dll: &std::ffi::CStr, name: &std::ffi::CStr, with: usize)
                 return None;
             }
             desc += 20;
+        }
+    }
+}
+
+/// (Diagnostics, `VICTORY_CLOCK_CALLERS=1`) Who reads the clock: every 256th
+/// call's five callers (offsets in victory.exe), counted, and the busiest
+/// written to the log every 2^20 calls. Profiles have no call chains under
+/// Wine, and the clock was 1.5 % of the list threads' samples (28 Nov).
+#[cfg(feature = "diagnostics")]
+mod callers {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<std::collections::BTreeMap<[usize; 5], u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    /// Set at [`super::install`] from `VICTORY_CLOCK_CALLERS`: a plain load
+    /// at each reading of the clock (a call to look was 0.8 % of the
+    /// submitting thread).
+    pub(super) static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn read_switch() {
+        ON.store(std::env::var_os("VICTORY_CLOCK_CALLERS").is_some_and(|v| v == "1"), Relaxed);
+    }
+
+    fn base() -> usize {
+        static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        // SAFETY: the executable's own handle.
+        *BASE.get_or_init(|| unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize)
+    }
+
+    #[inline(never)]
+    pub(super) fn note() {
+        let n = CALLS.fetch_add(1, Relaxed);
+        if n % 256 != 0 {
+            return;
+        }
+        let mut frames = [std::ptr::null_mut(); 5];
+        // SAFETY: room for the frames asked for.
+        let got = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 5, frames.as_mut_ptr(), std::ptr::null_mut())
+        } as usize;
+        let base = base();
+        let mut key = [0usize; 5];
+        // Five: std's own frames of `Instant::now` come first.
+        for (k, f) in key.iter_mut().zip(frames.iter().take(got)) {
+            *k = (*f as usize).wrapping_sub(base);
+        }
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        *seen.entry(key).or_default() += 1;
+        if n % (1 << 20) == 0 && n > 0 {
+            let mut most: Vec<(u64, [usize; 5])> = seen.iter().map(|(k, v)| (*v, *k)).collect();
+            most.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let total: u64 = most.iter().map(|m| m.0).sum();
+            let text: Vec<String> = most
+                .iter()
+                .take(16)
+                .map(|(c, k)| format!("{:.1}% {:#x} < {:#x} < {:#x} < {:#x} < {:#x}", 100.0 * *c as f64 / total.max(1) as f64, k[0], k[1], k[2], k[3], k[4]))
+                .collect();
+            tracing::info!(calls = n, "clock callers (every 256th, offsets in victory.exe): {}", text.join("; "));
         }
     }
 }

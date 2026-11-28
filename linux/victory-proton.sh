@@ -129,8 +129,24 @@ thp_watch() {
 if [ "${VICTORY_THP:-1}" != 0 ]; then
     thp_watch $$ &
 fi
+# --- No swapping of the game's memory -----------------------------------------
+# With little RAM left beside the game and a swappy setup (zram, high
+# vm.swappiness), the kernel swaps the title's memory out a few minutes in:
+# up to 6 GB of its ~8 GB went to zram while turning, and from then on every
+# write-watch query took 3-4 times as long and copies 2.3 times: 22 -> 12-14
+# fps. In a systemd user scope with MemorySwapMax=0 (cgroup v2 with the
+# memory controller delegated to the user session, the systemd default; no
+# root) the game's pages stay in RAM and the kernel reclaims elsewhere.
+# Without such a scope the game starts as before. VICTORY_NOSWAP=0: off.
+scope=()
+if [ "${VICTORY_NOSWAP:-1}" = 1 ] && command -v systemd-run >/dev/null 2>&1; then
+    if systemd-run --user --scope --quiet --collect -p MemorySwapMax=0 -p MemoryZSwapMax=0 -- true 2>/dev/null; then
+        scope=(systemd-run --user --scope --quiet --collect -p MemorySwapMax=0 -p MemoryZSwapMax=0 --)
+        echo "swap: the game's memory is kept in RAM (VICTORY_NOSWAP=0 to turn off)"
+    fi
+fi
 cd "$REPO"
 cp -u "$D3DCOMPILER" "target/x86_64-pc-windows-msvc/$PROFILE/"
 # Without a terminal the exe dies on its first println: its output goes
 # through cmd /c into the log file instead.
-exec "$PROTON" run cmd /c "target\\x86_64-pc-windows-msvc\\$PROFILE\\victory.exe run $(win "$GAME_EXE") --execute $* > $(win "$log") 2>&1"
+exec ${scope[@]+"${scope[@]}"} "$PROTON" run cmd /c "target\\x86_64-pc-windows-msvc\\$PROFILE\\victory.exe run $(win "$GAME_EXE") --execute $* > $(win "$log") 2>&1"
