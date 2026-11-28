@@ -510,9 +510,7 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
     }
 }
 
@@ -532,9 +530,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_many(&self.dynamic);
+        self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -939,6 +936,15 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// P.4 census (release builds too): work dropped for want of a host
+/// pipeline, [no pipeline set (what the title has after slot 0x1c8/0x218
+/// failed), a pipeline set but no host pipeline for it].
+pub(crate) static NO_PIPELINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn no_pipeline_census(pipeline: usize) {
+    NO_PIPELINE[usize::from(pipeline != 0)].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -950,6 +956,9 @@ fn dropped(pipeline: usize) {
 
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+/// P.4: the resource the culling reads as its depth pyramid (`VICTORY_NATIVE_DESC_TRACE`).
+static PYRAMID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -1482,6 +1491,16 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // The console address of the bound view (sampler) heap's first
+        // descriptor: descriptors a shader loads through an address it read
+        // from memory are at (address - this) / size there (P.4).
+        if kind == victory_shader::emit::USER_VIEW_HEAP_START || kind == victory_shader::emit::USER_SAMPLER_HEAP_START {
+            let which = usize::from(kind == victory_shader::emit::USER_SAMPLER_HEAP_START);
+            return match self.heaps[which] {
+                0 => 0,
+                h => crate::descriptor::heap(h as This).start as u32,
+            };
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -1606,6 +1625,7 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1700,6 +1720,94 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        // P.4 (`VICTORY_NATIVE_DESC_TRACE=N`): for the first N bindings of
+        // pipelines made from 0x218's pieces, the first descriptors of each
+        // table they are given, read from the heap (dwords 0-1: the base
+        // address of a texture or buffer). Which texture the culling reads
+        // and which the depth-pyramid builders write (docs/p4-native-compute.md, "The culling family").
+        if compute && crate::pipeline::is_native(self.pipeline) {
+            static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+            let left = LEFT.get_or_init(|| {
+                std::sync::atomic::AtomicU32::new(std::env::var("VICTORY_NATIVE_DESC_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            });
+            if left.load(Ordering::Relaxed) > 0 && left.fetch_sub(1, Ordering::Relaxed) > 0 && self.heaps[0] != 0 {
+                let heap = crate::descriptor::heap(self.heaps[0] as This);
+                let (lo, hi) = (heap.start, heap.start + u64::from(heap.desc.count) * 32);
+                let mut text = String::new();
+                for (slot, root) in self.compute.iter().enumerate() {
+                    if let Root::Table(at) = *root {
+                        text += &format!(" t{slot}@{at:#x}:");
+                        for k in 0..12u64 {
+                            let a = at + 32 * k;
+                            if a < lo || a + 32 > hi {
+                                break;
+                            }
+                            // SAFETY: inside the bound heap's descriptors.
+                            let d = unsafe { std::slice::from_raw_parts(a as *const u32, 8) };
+                            text += &format!(" [{k}]{:08x}.{:08x}.{:08x}.{:08x}", d[0], d[1], d[2], d[3]);
+                            // A view record: the view it names (its resource).
+                            if let Some(v) = crate::descriptor::view(a) {
+                                text += &match v {
+                                    crate::descriptor::View::Shader(r, _) => {
+                                        // The culling's depth pyramid (entry 2): watched below.
+                                        if k == 2 {
+                                            PYRAMID.store(r, Ordering::Relaxed);
+                                        }
+                                        format!("=SRV(res {r:#x})")
+                                    }
+                                    crate::descriptor::View::Unordered(r, _, _) => format!("=UAV(res {r:#x})"),
+                                    crate::descriptor::View::Constant(at, n) => format!("=CBV({at:#x},{n})"),
+                                    crate::descriptor::View::Placed(u, _, w) => format!("=PLACED({}, {:#x})", if u { "UAV" } else { "SRV" }, u64::from(w[10]) | u64::from(w[11]) << 32),
+                                    _ => "=other".into(),
+                                };
+                            }
+                        }
+                    } else if let Root::Constants(c) = root {
+                        text += &format!(" c{slot}:{c:x?}");
+                    }
+                }
+                tracing::info!(pipeline = format_args!("{:#x}", self.pipeline), "P.4 desc trace:{text}");
+            }
+        }
+        // P.4 (`VICTORY_WATCH_RESOURCE=<hex>`): every compute binding whose
+        // tables name that resource as unordered access (who writes the
+        // depth pyramid the culling reads), first 64 entries of each table.
+        if compute
+            && let Some(watch) = std::env::var("VICTORY_WATCH_RESOURCE").ok().and_then(|v| {
+                // `pyramid`: the resource the culling's trace saw at its entry 2.
+                if v == "pyramid" {
+                    Some(PYRAMID.load(Ordering::Relaxed)).filter(|&r| r != 0)
+                } else {
+                    usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()
+                }
+            })
+            && self.heaps[0] != 0
+        {
+            let heap = crate::descriptor::heap(self.heaps[0] as This);
+            let (lo, hi) = (heap.start, heap.start + u64::from(heap.desc.count) * 32);
+            for (slot, root) in self.compute.iter().enumerate() {
+                if let Root::Table(at) = *root {
+                    for k in 0..64u64 {
+                        let a = at + 32 * k;
+                        if a < lo || a + 32 > hi {
+                            break;
+                        }
+                        if let Some(crate::descriptor::View::Unordered(r, _, _)) = crate::descriptor::view(a)
+                            && r == watch
+                        {
+                            static SEEN: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+                            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(self.pipeline) {
+                                tracing::info!(
+                                    pipeline = format_args!("{:#x}", self.pipeline),
+                                    native = crate::pipeline::is_native(self.pipeline),
+                                    "P.4 watch: a compute pipeline writes the watched resource (table {slot}, entry {k})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -3071,6 +3179,7 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
@@ -3086,6 +3195,46 @@ impl State {
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
             return;
+        }
+        // P.4 (`VICTORY_HEAP_TRACE=N`): the first N dispatches of any
+        // pipeline: the view heap's console address range beside the table
+        // values the list holds (are tables console addresses in that range?).
+        {
+            static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+            let left = LEFT.get_or_init(|| {
+                std::sync::atomic::AtomicU32::new(std::env::var("VICTORY_HEAP_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            });
+            if left.load(Ordering::Relaxed) > 0 && left.fetch_sub(1, Ordering::Relaxed) > 0 && self.heaps[0] != 0 {
+                let heap = crate::descriptor::heap(self.heaps[0] as This);
+                tracing::info!(
+                    start = format_args!("{:#x}", heap.start),
+                    count = heap.desc.count,
+                    end = format_args!("{:#x}", heap.start + u64::from(heap.desc.count) * 32),
+                    roots = format_args!("{:x?}", self.compute),
+                    "P.4 heap trace"
+                );
+            }
+        }
+        // P.4 (`VICTORY_NATIVE_TRACE=N`): the first N dispatches of pipelines
+        // made from 0x218's pieces: the root values the title's list holds,
+        // its heaps, the groups.
+        {
+            static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
+            let left = LEFT.get_or_init(|| {
+                std::sync::atomic::AtomicU32::new(std::env::var("VICTORY_NATIVE_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            });
+            if left.load(Ordering::Relaxed) > 0
+                && crate::pipeline::is_native(self.pipeline)
+                && left.fetch_sub(1, Ordering::Relaxed) > 0
+            {
+                tracing::info!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    groups = format_args!("{x}x{y}x{z}"),
+                    heaps = format_args!("{:x?}", self.heaps),
+                    roots = format_args!("{:x?}", self.compute),
+                    "P.4 trace: a dispatch of a native pipeline"
+                );
+            }
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3280,6 +3429,7 @@ impl State {
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
@@ -3364,6 +3514,7 @@ impl State {
         const DRAW_CONSTANTS: u32 = 56;
         let wanted = list_slots();
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             return String::new();
         };
         let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
@@ -4065,6 +4216,7 @@ impl State {
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -4137,6 +4289,7 @@ impl State {
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             return false;
         };
         let rects = u64::from(count / 3);
@@ -4335,6 +4488,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            no_pipeline_census(self.pipeline);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

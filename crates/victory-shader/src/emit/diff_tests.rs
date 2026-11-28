@@ -163,7 +163,7 @@ const CASES: &[(&str, &str)] = &[
 
 const CS_RS: &str = "RootConstants(num32BitConstants=4, b0), \
                      DescriptorTable(SRV(t0, numDescriptors=4)), DescriptorTable(Sampler(s0)), \
-                     DescriptorTable(UAV(u0, numDescriptors=4)), CBV(b1), SRV(t4), \
+                     DescriptorTable(UAV(u0, numDescriptors=5)), CBV(b1), SRV(t4), \
                      DescriptorTable(SRV(t0, space=2, numDescriptors=9)), \
 \
                      StaticSampler(s3, filter=FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, \
@@ -203,6 +203,124 @@ TextureCube cubet : register(t8, space2);
 /// Compute shaders, each `cs`, dispatched as 2×2 groups of 8×8 threads
 /// over a 16×16 texture and a 256-dword buffer.
 const CS_CASES: &[(&str, &str)] = &[
+    // Unsigned differences that stop at zero and sums that stop at the top:
+    // the console compiler can use the `clamp` of `v_sub_nc_u32` /
+    // `v_add_nc_u32` (P.4: integer output modifiers).
+    (
+        "saturating unsigned add and subtract",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            uint a = raw.Load(4 * (n & 31)) ^ (n * 2654435761u);
+            uint b = (n * 40503u) ^ asuint(k.x);
+            uint dif = a > b ? a - b : 0;
+            uint s = a + b;
+            uint sat = s < a ? 0xffffffffu : s;
+            outb.Store2(8 * n, uint2(dif, sat));
+        }"#,
+    ),
+    // An atomic subtraction on a raw buffer (the console compiler's
+    // `buffer_atomic_sub`), with and without the old value.
+    (
+        "buffer atomic sub",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            outb.Store(4 * n, 1000 + n);
+            DeviceMemoryBarrierWithGroupSync();
+            uint old;
+            outb.InterlockedAdd(4 * (n & 15), -(int)(n & 7), old);
+            DeviceMemoryBarrierWithGroupSync();
+            outb.Store(4 * (n + 512), old & 0);
+        }"#,
+    ),
+    // A constant table indexed per lane: the console compiler keeps it in the
+    // code and reads it through a buffer descriptor built around it
+    // (P.4: "a descriptor built around a table in the code").
+    (
+        "constant table indexed per lane",
+        r#"static const uint lut[24] = {
+            0x9e3779b9, 0x7f4a7c15, 0xf39cc060, 0x5ced96c6, 0x1b873593, 0xcc9e2d51,
+            0x85ebca6b, 0xc2b2ae35, 0x27d4eb2f, 0x165667b1, 0xd3a2646c, 0xfd7046c5,
+            0xb55a4f09, 0x8ebc6af0, 0x5bd1e995, 0x6a09e667, 0xbb67ae85, 0x3c6ef372,
+            0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19, 0x428a2f98 };
+        CS {
+            uint n = d.y * 16 + d.x;
+            uint a = lut[(n * 7) % 24];
+            uint b = lut[(raw.Load(4 * (n & 31)) + n) % 24];
+            outb.Store2(8 * n, uint2(a, b ^ a));
+        }"#,
+    ),
+    // A compare against a quad neighbour's value: the console compiler can
+    // fold the lane read into the compare as DPP (P.4: `v_cmp_* … dpp`).
+    (
+        "compare with a quad neighbour",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            float f = asfloat(raw.Load(4 * (n & 31)) & 0x3fffffff) + float(n) * 0.5;
+            float qd = QuadReadAcrossDiagonal(f);
+            float qx = QuadReadAcrossX(f);
+            outb.Store(4 * n, (qd > f ? 1u : 0u) | (qx < f ? 2u : 0u));
+        }"#,
+    ),
+    // An LDS counter bumped by 1 in some lanes, the old value kept: the
+    // console compiler makes it `ds_append` (P.4: family 0x1cd48770).
+    (
+        "lds append",
+        r#"groupshared uint cnt[4];
+        CS {
+            if (i < 4) cnt[i] = 0;
+            GroupMemoryBarrierWithGroupSync();
+            uint old = 0;
+            if ((d.x & 3) != 0) InterlockedAdd(cnt[2], 1, old);
+            GroupMemoryBarrierWithGroupSync();
+            outb.Store(4 * (d.y * 16 + d.x), old + cnt[2] * 1000);
+        }"#,
+    ),
+    // P.4 (docs/p4-native-compute.md, "Shortcuts", 1): a store of the alpha
+    // channel alone, which the console compiler makes an image store of
+    // mask 0x8 and the translation a read of the texel, the channel
+    // replaced, all four written.
+    (
+        "half alpha-only store",
+        // A half-precision texture (the title's mask-0x8 stores are `d16`):
+        // a texel read, its alpha set, written back; others written whole.
+        r#"RWTexture2D<half4> outh : register(u4);
+        CS {
+            half4 c = outh[d.xy];
+            if (((d.x ^ d.y) & 1) != 0) {
+                c.w = (half)1.0;
+                outh[d.xy] = c;
+            } else {
+                outh[d.xy] = half4(d.x * 0.25, d.y * 0.5, k.x, 0.5);
+            }
+        }"#,
+    ),
+    (
+        "alpha-only store, read and written back",
+        // The texel read, its alpha changed, written back: the colour is
+        // the one read, so the console compiler may store the alpha alone.
+        r#"CS {
+            float4 c = outt[d.xy];
+            if (((d.x ^ d.y) & 1) != 0) {
+                c.w = k.z + d.x;
+                outt[d.xy] = c;
+            } else {
+                outt[d.xy] = float4(d.x * 0.25, d.y * 0.5, k.x, 1.0);
+            }
+        }"#,
+    ),
+    (
+        "alpha-only store",
+        // Each thread writes its texel; after the barrier, half of them set
+        // the alpha of their neighbour's texel, whose colour they do not
+        // know: the compiler must keep it (one writer per texel there).
+        r#"CS {
+            outt[d.xy] = float4(d.x * 0.25, d.y * 0.5, k.x, 0.125);
+            DeviceMemoryBarrierWithGroupSync();
+            if ((d.x & 1) != 0) {
+                outt[uint2(d.x ^ 1, d.y)].w = k.z + d.x;
+            }
+        }"#,
+    ),
     (
         "ids and stores",
         r#"CS {
@@ -532,6 +650,91 @@ const CS_CASES: &[(&str, &str)] = &[
             outb.Store2(8 * n, uint2(uint(q >> 7) ^ z, uint(w >> (n & 15))));
         }"#,
     ),
+    // Wave-wide boolean tests stored as data without `v_mbcnt`: SCC of a mask
+    // operation read via `s_cselect_b32` and `s_not_b64`.
+    (
+        "wave any and all as data",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            uint x = raw.Load(4 * (n & 31));
+            bool a = (x & 3) == 1;
+            bool b = (d.x + d.y) < 32;
+            uint r0 = WaveActiveAnyTrue(a) ? 11 : 22;
+            uint r1 = WaveActiveAllTrue(b) ? 33 : 44;
+            uint r2 = WaveActiveAllTrue(!a) ? 55 : 66;
+            uint r3 = WaveActiveAllEqual(g.x) ? 77 : 88;
+            outb.Store4(16 * n, uint4(r0, r1, r2, r3));
+        }"#,
+    ),
+    // Lane masks carried across divergent branches and reconvergence, then
+    // read as ballots and bit counts.
+    (
+        "lane mask across branches",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            uint x = raw.Load(4 * (n & 31));
+            bool c = false;
+            [branch] if ((i & 3) != 0) {
+                c = (x & 1) != 0;
+            } else {
+                c = (x & 2) != 0;
+            }
+            uint4 bal = WaveActiveBallot(c);
+            uint cnt = WaveActiveCountBits(c);
+            uint pre = WavePrefixCountBits(c);
+            outb.Store4(16 * n, uint4(bal.x, bal.y, cnt, pre));
+        }"#,
+    ),
+    // Negated and combined lane masks inside and outside divergent branches
+    // (exercises scalar bitwise mask reconstruction and `s_bcnt0`/`s_ff0`).
+    (
+        "negated and combined lane masks",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            uint x = raw.Load(4 * (n & 31));
+            bool a = (x & 1) != 0;
+            uint4 ba = WaveActiveBallot(a);
+            uint4 nba = ~ba;
+            uint r0 = countbits(nba.x) + countbits(nba.y);
+            uint r1 = firstbitlow(nba.x);
+            uint r2 = 0, r3 = 0;
+            [branch] if ((i & 1) == 0) {
+                bool b = (x & 4) != 0;
+                uint4 bb = WaveActiveBallot(b);
+                uint4 diff = ba & ~bb;
+                r2 = countbits(diff.x) + countbits(diff.y);
+                r3 = firstbitlow(diff.x | diff.y);
+            }
+            outb.Store4(16 * n, uint4(r0, r1, r2, r3));
+        }"#,
+    ),
+    // Whole-wave reductions with hoisted non-inline identities (+inf, -inf,
+    // INT_MAX, INT_MIN) and bit/prefix ops inside a divergent branch.
+    (
+        "wave min and max of floats and ints",
+        r#"CS {
+            uint n = d.y * 16 + d.x;
+            float f = float(int(n) - 120) * k.x + float(i & 7) * 0.25;
+            int si = int(n * 17) - 2000;
+            uint ui = (n * 2654435761u) ^ asuint(k.y);
+            float fmin = 0, fmax = 0;
+            int imin = 0, imax = 0;
+            uint umin = 0, umax = 0, bor = 0, band = 0, bxor = 0, psum = 0;
+            [branch] if ((i & 3) != 3) {
+                fmin = WaveActiveMin(f);
+                fmax = WaveActiveMax(f);
+                imin = WaveActiveMin(si);
+                imax = WaveActiveMax(si);
+                umin = WaveActiveMin(ui);
+                umax = WaveActiveMax(ui);
+                bor = WaveActiveBitOr(ui & 0xFFFF);
+                band = WaveActiveBitAnd(ui | 0xFF00);
+                bxor = WaveActiveBitXor(ui & 0xFF);
+                psum = WavePrefixSum(i & 7);
+            }
+            outb.Store4(16 * n, uint4(asuint(fmin) ^ asuint(fmax), uint(imin ^ imax), umin ^ umax, bor ^ band ^ bxor ^ psum));
+        }"#,
+    ),
 ];
 
 const MS_COMMON: &str = r#"
@@ -704,8 +907,8 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
             (RootType::Table, 1) => 32,
             (RootType::Table, 2) => 16,
             (RootType::Table, 3) => 5 * 32,
-            // The typed views of `raw` (compute) from 9.
-            (RootType::Table, 6) => 9 * 32,
+            // The typed views of `raw` (compute) from 10.
+            (RootType::Table, 6) => 10 * 32,
             other => panic!("unexpected user data {other:?}"),
         };
     }
@@ -1148,6 +1351,8 @@ fn translated_compute_matches_pc() {
         View::TextureUav(16, 16),
         View::UintTextureUav(16, 16),
         View::HalfUav(256),
+        // u4: an RGBA16F texture (half-precision stores, `d16`).
+        View::HalfTextureUav(16, 16),
     ];
     let typed_view = |format, bytes| View::Buffer {
         data: &raw_data,
@@ -1167,6 +1372,28 @@ fn translated_compute_matches_pc() {
             View::Cube(4, 1, &cube_texels),
         ])
         .collect();
+    // The layer's table of strides for these views, by heap slot: bytes per
+    // element (structured: the stride; raw: 1; typed: the format's), and
+    // for typed views of integer formats `VIEW_INTEGER` (and `VIEW_SIGNED`).
+    let strides: Vec<u32> = {
+        let mut t = vec![0u32; (super::SLOT_STRIDES_BYTES / 4) as usize];
+        for (i, v) in views.iter().enumerate() {
+            t[i] = match *v {
+                View::Buffer { stride: Stride::Raw, .. } | View::RawUav(_) => 1,
+                View::Buffer { stride: Stride::Typed, .. } => 16,
+                View::Buffer { stride: Stride::Structured(n), .. } => n,
+                View::Buffer { stride: Stride::Format(f, n), .. } => {
+                    n | match f {
+                        DXGI_FORMAT_R8G8B8A8_UINT | DXGI_FORMAT_R16G16B16A16_UINT => super::VIEW_INTEGER,
+                        _ => 0,
+                    }
+                }
+                View::HalfUav(_) => 8,
+                _ => 0,
+            };
+        }
+        t
+    };
     let root_cbv = floats(64, -0.125);
     let root_srv: Vec<u32> = (0..32u32).map(|i| i * 0x0001_0003 + 7).collect();
     let samplers = [D3D12_SAMPLER_DESC {
@@ -1229,11 +1456,13 @@ fn translated_compute_matches_pc() {
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
         root_views.sort_unstable();
         for (n, (slot, srv)) in root_views.into_iter().enumerate() {
-            assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
-            let data = if srv {
-                root_srv.clone()
+            // The table of strides by heap slot (`SLOT_STRIDES`), as the
+            // layer fills it (victory-gpu `view_stride`, `view_kind`).
+            let data = if srv && slot == super::SLOT_STRIDES {
+                strides.clone()
             } else {
-                root_cbv.clone()
+                assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
+                if srv { root_srv.clone() } else { root_cbv.clone() }
             };
             roots.push((1 + n as u32, Root::View { srv, data }));
         }
@@ -1275,7 +1504,7 @@ fn translated_compute_matches_pc() {
                             data: root_srv.clone(),
                         },
                     ),
-                    (6, table(false, 9)),
+                    (6, table(false, 10)),
                 ]),
             )
             .unwrap();
