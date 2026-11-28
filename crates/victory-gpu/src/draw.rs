@@ -1772,8 +1772,12 @@ impl State {
         // P.4 (`VICTORY_WATCH_RESOURCE=<hex>`): every compute binding whose
         // tables name that resource as unordered access (who writes the
         // depth pyramid the culling reads), first 64 entries of each table.
+        // (The variable read once: read at every compute binding, Wine's
+        // environment lookup walked the whole block each time, 12 % of the
+        // recording threads' time and 1.7 us a list call, 28 Nov.)
+        static WATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         if compute
-            && let Some(watch) = std::env::var("VICTORY_WATCH_RESOURCE").ok().and_then(|v| {
+            && let Some(watch) = WATCH.get_or_init(|| std::env::var("VICTORY_WATCH_RESOURCE").ok()).as_deref().and_then(|v| {
                 // `pyramid`: the resource the culling's trace saw at its entry 2.
                 if v == "pyramid" {
                     Some(PYRAMID.load(Ordering::Relaxed)).filter(|&r| r != 0)

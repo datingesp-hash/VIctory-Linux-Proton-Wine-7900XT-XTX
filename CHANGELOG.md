@@ -17,6 +17,24 @@ from the same save in the same house (`victory-abtest`; standing, or turning the
 time). In-run A/B: phases of 20 s alternating inside one run (`VICTORY_AB`), compared with the
 scene's draw count taken out.
 
+### Standing back from 43 to 36 ms: an environment read per compute dispatch (since P.4)
+Since the P.4 merge (pull request #3), standing frames took 43.3 ms instead of 36.3, with P.4 off.
+Bisected to the P.4 commit itself (port-1 checks, whole-heap mapping and the loading bar ruled out
+by their switches): each translated list call took 7.3 us instead of 5.6, with the same CPU work,
+and the list threads spent 12 % of their time in Wine's `ntdll.dll`, in its environment lookup
+(`RtlQueryEnvironmentVariable_U`, string compares). The diagnostics switch
+`VICTORY_WATCH_RESOURCE` was read with `std::env::var` at every compute binding, on every
+recording thread, and Wine walks the whole environment block for each. It is read once now. And
+`pipeline::is_native`, asked at every compute binding, takes the set's lock only once any native
+pipeline exists. Nothing else changes. Run-level 2+2 standing against the build before the merge:
+-0.3 +- 0.2 ms (list calls 5.6 us in both).
+
+### The huge-page watcher finds the port-1 heap again (launchers)
+The same merge changed the port-1 heap's log line ("made private memory whole ... bytes=" instead
+of "are private memory ... len="), so the launchers' huge-page watcher found no ranges and the
+185 MB heap stayed in 4 KiB pages. Both launchers now read both forms. (Not the cause of the
+43 ms above: with it fixed alone, frames stayed at 43 ms.)
+
 ### The game's memory is not swapped out (launcher, `VICTORY_NOSWAP`, on by default)
 Turning runs fell, a few minutes in and in about half of them, from ~22 to 12-14 fps: with the
 same work, the write-watch queries took 3-4 times as long (~30 -> ~100 ms per 5 s line) and the

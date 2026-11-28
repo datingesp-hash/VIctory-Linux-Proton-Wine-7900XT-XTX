@@ -664,6 +664,7 @@ pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut T
         // SAFETY: hand_out wrote the object on success.
         let made = unsafe { *out } as usize;
         NATIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(made);
+        ANY_NATIVE.store(true, std::sync::atomic::Ordering::Release);
     }
     hr
 }
@@ -671,8 +672,16 @@ pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut T
 /// P.4: the pipeline objects made from device method 0x218's pieces.
 static NATIVE: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Whether any pipeline was made from 0x218's pieces: [`is_native`] asks the
+/// set's lock only then (it is asked at every compute binding, on every
+/// recording thread).
+static ANY_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether `pipeline` was made from 0x218's pieces (P.4 trace).
 pub(crate) fn is_native(pipeline: usize) -> bool {
+    if !ANY_NATIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     NATIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&pipeline)
 }
 
