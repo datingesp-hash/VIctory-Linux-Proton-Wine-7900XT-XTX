@@ -496,6 +496,14 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    /// The one block `block` branches to, if it branches to one only.
+    pub fn only_successor(&self, block: usize) -> Option<usize> {
+        match self.blocks.get(block)?.term {
+            Some(Term::Br(t)) => Some(t),
+            _ => None,
+        }
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -916,6 +924,11 @@ impl Module {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
                     let a = abs(v);
+                    if a >= inst_id {
+                        // Which instruction, reading what (to find the lowering that
+                        // put a use before its definition).
+                        eprintln!("FORWARD-REF in {:?} reads {:?}", inst.op, match v { V::Inst(k) => self.insts.get(k as usize).map(|d| format!("{:?}", d.op)), _ => None });
+                    }
                     assert!(a < inst_id, "forward reference outside a phi");
                     u64::from(inst_id - a)
                 };

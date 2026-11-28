@@ -480,6 +480,222 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         u8 resource kind (DXIL's), u8 0, u32 register
 ///   0x43  the shader hash (16 B); the last record
 /// ```
+/// The user SGPR a program uses as its view heap's 32-bit base, if its
+/// first straight-line instructions show it: a scalar load of 4 or 8 dwords
+/// from the pair (that SGPR, 0) at an offset shifted left by 5.
+thread_local! {
+    static HEAP_PREV: std::cell::RefCell<Option<(usize, String, (bool, bool))>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Dwords a scalar memory load of this name writes (`s_load_dwordx4`: 4).
+fn smem_dwords(name: &str) -> usize {
+    match name.rsplit_once("dword") {
+        Some((_, "")) => 1,
+        Some((_, n)) => n.trim_start_matches('x').parse().unwrap_or(16),
+        None => 16,
+    }
+}
+
+fn view_heap_sgpr(code: &[u8], user_sgprs: u8, taken: &[u8]) -> Option<u8> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum S {
+        User(u8),
+        /// A user SGPR plus an offset (`s_add_u32 d, sX, sY`).
+        Plus(u8),
+        Zero,
+        Times32,
+        Other,
+    }
+    // Descriptors of four dwords loaded from a user SGPR's heap, by their
+    // first SGPR: a buffer instruction that takes one as its resource
+    // shows that heap is the view heap (samplers are not buffers' resources).
+    let mut pending: Vec<(usize, u8)> = Vec::new();
+    let insts = match crate::gfx10::decode(code) {
+        Ok(i) => i,
+        Err(e) => {
+            if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
+                eprintln!("WHY-HEAP the code does not decode: {e}");
+            }
+            return None;
+        }
+    };
+    if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
+        eprintln!("WHY-HEAP {} instructions, last at {:#x}", insts.len(), insts.last().map_or(0, |i| i.offset));
+    }
+    let mut st = [S::Other; 106];
+    for (i, s) in st.iter_mut().enumerate().take(usize::from(user_sgprs)) {
+        *s = S::User(i as u8);
+    }
+    // In code order over the whole program (the base can be used first
+    // deep inside branches, e.g. `218_0000000f005f3e00` at 0x8a0); only the
+    // last two user SGPRs count, the only places the census found.
+    for inst in insts.iter() {
+        if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
+            HEAP_PREV.with(|p| {
+                let mut p = p.borrow_mut();
+                if let Some((o, n, b)) = p.take()
+                    && b != (st[6] == S::User(6), st[7] == S::Zero)
+                {
+                    eprintln!("WHY-HEAP s6/s7 changed by {n} at {o:#x}");
+                }
+                *p = Some((inst.offset, inst.name().unwrap_or("?").to_string(), (st[6] == S::User(6), st[7] == S::Zero)));
+            });
+        }
+        let w = inst.words[0];
+        let sdst = ((w >> 16) & 0x7f) as usize;
+        match inst.name() {
+            Some("s_mov_b32") => {
+                let src = (w & 0xff) as usize;
+                let v = match src {
+                    0..=105 => st[src],
+                    128 => S::Zero,
+                    _ => S::Other,
+                };
+                if sdst < st.len() {
+                    st[sdst] = v;
+                }
+            }
+            Some("s_lshl_b32") if (w >> 8) & 0xff == 133 => {
+                if sdst < st.len() {
+                    st[sdst] = S::Times32;
+                }
+            }
+            Some("s_add_u32") => {
+                let (a, b) = ((w & 0xff) as usize, ((w >> 8) & 0xff) as usize);
+                let v = match (a, b) {
+                    // `0 + carry`: a heap address's high half.
+                    (128, 253) | (253, 128) => S::Zero,
+                    (0..=105, _) if matches!(st[a], S::User(_)) && b != 253 => match st[a] {
+                        S::User(x) => S::Plus(x),
+                        _ => S::Other,
+                    },
+                    (_, 0..=105) if matches!(st[b], S::User(_)) && a != 253 => match st[b] {
+                        S::User(x) => S::Plus(x),
+                        _ => S::Other,
+                    },
+                    _ => S::Other,
+                };
+                if sdst < st.len() {
+                    st[sdst] = v;
+                }
+            }
+            // A scalar buffer load takes it as its base (SMEM `sbase`, in
+            // units of two).
+            Some(name) if name.starts_with("s_buffer_") => {
+                let base = ((w & 0x3f) * 2) as usize;
+                if let Some(&(_, x)) = pending.iter().find(|p| p.0 == base) {
+                    if !taken.contains(&x) {
+                        return Some(x);
+                    }
+                }
+                let sdata = ((w >> 6) & 0x7f) as usize;
+                for s in st.iter_mut().skip(sdata).take(smem_dwords(name)) {
+                    *s = S::Other;
+                }
+            }
+            Some(name) if (name.starts_with("buffer_") || name.starts_with("tbuffer_")) && inst.words.len() >= 2 => {
+                // MUBUF/MTBUF: the resource's first SGPR in bits 16-20 of the
+                // second dword, in units of four.
+                let rsrc = (((inst.words[1] >> 16) & 0x1f) * 4) as usize;
+                if let Some(&(_, x)) = pending.iter().find(|p| p.0 == rsrc) {
+                    if !taken.contains(&x) {
+                        return Some(x);
+                    }
+                }
+            }
+            Some("s_load_dwordx4" | "s_load_dwordx8") if inst.words.len() >= 2 => {
+                let base = ((w & 0x3f) * 2) as usize;
+                let soffset = (inst.words[1] >> 25) as usize;
+                if std::env::var_os("VICTORY_WHY_HEAP").is_some() && base + 1 < st.len() {
+                    let d = |x: S| match x { S::User(u) => format!("user{u}"), S::Plus(u) => format!("plus{u}"), S::Zero => "zero".into(), S::Times32 => "x32".into(), S::Other => "other".into() };
+                    eprintln!("WHY-HEAP load at {:#x} base s{base} = {} / {}", inst.offset, d(st[base]), d(st[base + 1]));
+                }
+                // Eight dwords from (sX, 0) at any offset: an image descriptor,
+                // which only the view heap holds (a sampler is four dwords).
+                if inst.name() == Some("s_load_dwordx8")
+                    && base + 1 < st.len()
+                    && let (S::User(x), S::Zero) = (st[base], st[base + 1])
+                    && x + 2 >= user_sgprs
+                {
+                    if !taken.contains(&x) {
+                        return Some(x);
+                    }
+                }
+                // A heap address computed by an add (a waterfall loop's: the
+                // first lane's byte offset added to the heap's base).
+                if base + 1 < st.len()
+                    && let (S::Plus(x), S::Zero) = (st[base], st[base + 1])
+                    && x + 2 >= user_sgprs
+                {
+                    let sdata = ((w >> 6) & 0x7f) as usize;
+                    if inst.name() == Some("s_load_dwordx8") {
+                        if !taken.contains(&x) {
+                        return Some(x);
+                    }
+                    }
+                    pending.retain(|p| p.0 != sdata);
+                    pending.push((sdata, x));
+                }
+                if base + 1 < st.len()
+                    && let (S::User(x), S::Zero) = (st[base], st[base + 1])
+                    && soffset < st.len()
+                    && st[soffset] == S::Times32
+                    && x + 2 >= user_sgprs
+                {
+                    if !taken.contains(&x) {
+                        return Some(x);
+                    }
+                }
+                let sdata = ((w >> 6) & 0x7f) as usize;
+                let n = if inst.name() == Some("s_load_dwordx8") { 8 } else { 4 };
+                for s in st.iter_mut().skip(sdata).take(n) {
+                    *s = S::Other;
+                }
+            }
+            // SOPP (branches, waits, `s_nop`) and SOPC (compares) have no
+            // destination: their bits 16-22 are the opcode, not an SGPR
+            // (taking them so lost s10 at every `s_cbranch` of opcode 10).
+            Some(name)
+                if name.starts_with("s_")
+                    && matches!(inst.encoding, crate::gfx10::Encoding::Sop1 | crate::gfx10::Encoding::Sop2 | crate::gfx10::Encoding::Sopk | crate::gfx10::Encoding::Smem) =>
+            {
+                // Another scalar instruction: whatever it writes is no
+                // longer what was tracked (SOP1/SOP2/SOPK keep sdst there).
+                if sdst < st.len() && !name.starts_with("s_cmp") && !name.starts_with("s_buffer") && !name.starts_with("s_load") {
+                    st[sdst] = S::Other;
+                }
+                if name.starts_with("s_load") || name.starts_with("s_buffer_load") {
+                    let sdata = ((w >> 6) & 0x7f) as usize;
+                    for s in st.iter_mut().skip(sdata).take(smem_dwords(name)) {
+                        *s = S::Other;
+                    }
+                }
+            }
+            Some(name) if name.starts_with("v_readlane") || name.starts_with("v_readfirstlane") || (name.starts_with("v_cmp") && inst.words.len() >= 2) => {
+                // VOP3 writes its SGPR result in bits 0-7; the VOP1 form of
+                // `v_readfirstlane_b32` in bits 17-24 (bits 0-8 are its
+                // source: a v6 there "overwrote" s6 and s7).
+                let d = if inst.encoding == crate::gfx10::Encoding::Vop1 {
+                    ((w >> 17) & 0xff) as usize
+                } else {
+                    (w & 0xff) as usize
+                };
+                if d + 1 < st.len() {
+                    st[d] = S::Other;
+                    st[d + 1] = S::Other;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An `FSPX` piece of ours (not the console's): the title's root signature
+/// flags (`D3D12_ROOT_SIGNATURE_FLAGS`, u32), added where the pieces are put
+/// back together (the layer's `device::native_compute`, the P.4 harness).
+pub const FSPX_ROOT_FLAGS: u32 = 0x7F;
+
 pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(part, 4)? != FSPX_VERSION {
         return Err(Malformed("unknown FSPX version"));
@@ -536,7 +752,16 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            // For a buffer (a 4-dword descriptor read as SRV or UAV) the word
+            // after the register is its element size: a multiple of 4, or 1
+            // for a raw buffer (always so over 0x218's 2,680 programs, P.4);
+            // for a texture it is its view dimension.
+            stride: if e[20] == 4 && matches!(e[4], 0 | 3) {
+                let stride = le32(e, 16);
+                if stride == 1 || (stride >= 4 && stride.is_multiple_of(4)) { stride } else { 0 }
+            } else {
+                0
+            },
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -544,6 +769,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
+            // Root constants (a constant buffer the root signature holds in
+            // place; device method 0x218's programs, P.4): as many user
+            // SGPRs as the record's descriptor dwords say.
+            RootType::Constants => u32::from(e[20]),
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
@@ -559,6 +788,125 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             });
         }
         used.push(u);
+    }
+    // The title's own programs (device method 0x218, P.4) also get the
+    // resource and sampler heaps' 32-bit bases in the last two user SGPRs,
+    // which the metadata does not list: they fetch descriptors from the heap
+    // by index (`s_add_u32 addr, s[n-2], index * 32`). Taken as such where
+    // no listed parameter covers them.
+    let user_sgprs = ((u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1F) as u8;
+    let covered = |layout: &[RootParam], r: u8| {
+        layout
+            .iter()
+            .any(|p| (p.user_data..p.user_data.saturating_add(p.sgprs as u8)).contains(&r))
+    };
+    // Where the code shows it, the view heap's place: the user SGPR it uses
+    // as a 32-bit base with an index times 32 (`s_mov sA, sX; s_mov sA+1, 0;
+    // s_lshl sI, sJ, 5; s_load_dwordx4/x8 …, s[A:A+1], sI`). It is s[n-1] in
+    // 187 of the 2,680 programs and s[n-2] in 59: the fixed rule below got
+    // the first kind wrong, and a root-constants record sized by its
+    // descriptor dwords (`e[20]`) could cover it (family 0x33cb3490: half of
+    // Jason's house culled, `docs/p4-native-compute.md`, "The culling family").
+    // User SGPRs a listed table or root descriptor already holds: not the
+    // heap (the scan goes on past them: s5 found first hid s6 in
+    // `218_0000000f0e77c000`).
+    let taken: Vec<u8> = layout
+        .iter()
+        .filter(|p| matches!(p.root, RootType::Table | RootType::Descriptor))
+        .map(|p| p.user_data)
+        .collect();
+    // The title's root signature flags, where the pieces carry them
+    // ([`FSPX_ROOT_FLAGS`]): real data, checked against the code over all
+    // 2,680 programs (docs/p4-native-compute.md, "Heaps from the title's
+    // root signatures"). The heaps take the last user SGPRs: both indexed
+    // (0x400 | 0x800), views in s[n-2] and samplers in s[n-1]; one alone,
+    // it in s[n-1].
+    if let Ok(f) = entry(FSPX_ROOT_FLAGS).and_then(|b| u32_at(b, 0)) {
+        let views = f & 0x400 != 0;
+        let samplers = f & 0x800 != 0;
+        let mut heaps = Vec::new();
+        if views {
+            heaps.push((RootType::ResourceHeap, if samplers { 2 } else { 1 }, 0xFE));
+        }
+        if samplers {
+            heaps.push((RootType::SamplerHeap, 1, 0xFF));
+        }
+        for (root, at, slot) in heaps {
+            let Some(x) = user_sgprs.checked_sub(at) else { continue };
+            if taken.contains(&x) {
+                // A listed table there contradicts the flags: refused
+                // rather than guessed.
+                return Err(Malformed("a heap where the root signature puts a table"));
+            }
+            for p in layout.iter_mut() {
+                if p.root == RootType::Constants && p.user_data < x && u32::from(p.user_data) + p.sgprs > u32::from(x) {
+                    p.sgprs = u32::from(x - p.user_data);
+                }
+            }
+            layout.push(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: x,
+                slot,
+            });
+        }
+        if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
+            eprintln!("WHY-HEAP from the root signature flags {f:#x}: layout {:?}", layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect::<Vec<_>>());
+        }
+        return Ok(NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs,
+            layout,
+            used,
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: u32_at(packet, PACKET_RSRC2)?,
+                threads: [threads(0)?, threads(1)?, threads(2)?],
+            }),
+            code: code.to_vec(),
+        });
+    }
+    let view_heap = view_heap_sgpr(code, user_sgprs, &taken);
+    if std::env::var_os("VICTORY_WHY_HEAP").is_some() {
+        eprintln!("WHY-HEAP user SGPRs {user_sgprs}, view heap from the code {view_heap:?}, layout {:?}", layout.iter().map(|p| (p.root, p.user_data, p.sgprs)).collect::<Vec<_>>());
+    }
+    if let Some(x) = view_heap
+        && !layout.iter().any(|p| matches!(p.root, RootType::Table | RootType::Descriptor) && p.user_data == x)
+    {
+        for p in layout.iter_mut() {
+            if p.root == RootType::Constants && p.user_data < x && u32::from(p.user_data) + p.sgprs > u32::from(x) {
+                p.sgprs = u32::from(x - p.user_data);
+            }
+        }
+        layout.push(RootParam {
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: x,
+            slot: 0xFE,
+        });
+    }
+    for (root, at, slot) in [(RootType::ResourceHeap, 2, 0xFE), (RootType::SamplerHeap, 1, 0xFF)] {
+        if root == RootType::ResourceHeap && view_heap.is_some() {
+            continue;
+        }
+        if let Some(r) = user_sgprs.checked_sub(at)
+            && Some(r) != view_heap
+            && !covered(&layout, r)
+            && layout.iter().any(|p| p.user_data < r)
+        {
+            layout.push(RootParam {
+                root,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: r,
+                slot,
+            });
+        }
     }
     Ok(NativeProgram {
         stage: HwStage::Cs,
